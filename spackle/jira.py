@@ -421,10 +421,11 @@ def convert_jira_browse_url_to_xml(browse_url: str) -> str:
   if '/browse/' in parsed_url.path:
     path_parts = parsed_url.path.split('/browse/')
     if len(path_parts) == 2:
+      prefix = path_parts[0]  # e.g., '/jira' or ''
       ticket_key = path_parts[1].strip()
       # Only convert if we have a valid ticket key
       if ticket_key:
-        xml_path = f'/si/jira.issueviews:issue-xml/{ticket_key}/{ticket_key}.xml'
+        xml_path = f'{prefix}/si/jira.issueviews:issue-xml/{ticket_key}/{ticket_key}.xml'
         return urllib.parse.urlunparse(
           (parsed_url.scheme, parsed_url.netloc, xml_path, '', '', '')
         )
@@ -495,6 +496,8 @@ def fetch_jira_xml_from_url(url: str, timeout: int = 10) -> str:
 def parse_jira_to_markdown(xml_content: str) -> str:
   try:
     ticket = parse_jira_xml(xml_content)
+    if ticket is None:
+      return 'Error: No ticket found in XML'
     return format_ticket_markdown(ticket)
   except ValueError as e:
     return f'Error: {str(e)}'
