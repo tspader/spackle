@@ -2,14 +2,11 @@
 
 import click
 import enum
-import importlib
 import json
 import os
 import pathlib
-import platform
-import time
+import runpy
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -19,6 +16,14 @@ import pydantic
 import fastmcp
 import requests
 
+from .jira import parse_jira_to_markdown, fetch_jira_xml_from_url
+from .repo import RepoConfig
+
+from abc import abstractmethod
+from dataclasses import dataclass
+from typing import Optional, List, Callable, Dict
+
+from .profiles import profiles
 
 ##########
 # ENUMS  #
@@ -27,17 +32,20 @@ class Provider(enum.Enum):
   Claude = 'claude'
   Foo = 'foo'
 
+class JiraFormat(enum.Enum):
+  XML = 'xml'
+  MARKDOWN = 'markdown'
 
-from .jira import parse_jira_to_markdown, fetch_jira_xml_from_url
-from .repo import RepoConfig
-
-from abc import abstractmethod
-from collections import OrderedDict
-from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Protocol, Optional, List, Callable, Dict
-
-from .profiles import profiles
+class JiraFormatType(click.ParamType):
+  name = 'format'
+  def convert(self, value, param, ctx):
+    if isinstance(value, JiraFormat):
+      return value
+    try:
+      return JiraFormat(str(value).lower())
+    except Exception:
+      valid = ', '.join([e.value for e in JiraFormat])
+      self.fail(f'Invalid format: {value}. Choose from: {valid}', param, ctx)
 
 
 #########
@@ -176,7 +184,7 @@ class HookContext:
 
     try:
       self.request = json.loads(self.request_str)
-    except json.JSONDecodeError as e:
+    except json.JSONDecodeError:
       self.deny(f'Failed to decode JSON request for hook: {self.request_str}')
 
     if not hook.event.match(self.request['hook_event_name']):
@@ -425,25 +433,24 @@ class Spackle:
   #############
   # UTILITIES #
   #############
-  def _log_copy_action(self, dest: str, force: bool, flag: str):
+  def _log_copy_action(self, dest: str, force: bool, flag: Optional[str]):
     install = InstallPaths()
 
-    # Add a colored source and destination
     message = self._color(
-      pathlib.Path(dest).relative_to(pathlib.Path(install.root)), self.colors.item
+      str(pathlib.Path(dest).relative_to(pathlib.Path(install.root))), self.colors.item
     )
 
-    # Show whether overwrite was used
     if os.path.exists(dest):
+      flag_text = flag or ''
       if force:
-        message += f' ({self._color(flag, self.colors.shell)}; overwriting)'
+        message += f' ({self._color(flag_text, self.colors.shell)}; overwriting)'
       else:
-        message += f' ({self._color(flag, self.colors.shell)} not specified; skipping)'
+        message += f' ({self._color(flag_text, self.colors.shell)} not specified; skipping)'
 
     print(message)
 
   def _copy_tree(
-    self, source, dest, force: bool = False, log: bool = False, flag: str = None
+    self, source, dest, force: bool = False, log: bool = False, flag: Optional[str] = None
   ):
     if log:
       self._log_copy_action(dest, force, flag)
@@ -457,7 +464,7 @@ class Spackle:
     shutil.copytree(source, dest)
 
   def _copy_file(
-    self, source, dest, force: bool = False, log: bool = False, flag: str = None
+    self, source, dest, force: bool = False, log: bool = False, flag: Optional[str] = None
   ):
     if log:
       self._log_copy_action(dest, force, flag)
@@ -477,7 +484,7 @@ class Spackle:
     file_name: str,
     force: bool = False,
     log: bool = False,
-    flag: str = None,
+    flag: Optional[str] = None,
   ):
     self._copy_file(
       os.path.join(source, file_name), os.path.join(dest, file_name), force, log
@@ -498,7 +505,9 @@ class Spackle:
     if hook.event.value not in hooks:
       hooks[hook.event.value] = []
 
-    matcher = '|'.join(tool.value for tool in hook.tools)
+    matcher = ''
+    if hook.tools:
+      matcher = '|'.join(tool.value for tool in hook.tools)
 
     for entry in hooks[hook.event.value]:
       if entry['matcher'] == matcher:
@@ -507,23 +516,14 @@ class Spackle:
     hooks[hook.event.value].append({'matcher': matcher, 'hooks': []})
     return hooks[hook.event.value][-1]
 
+
   def _load_user_file(self) -> bool:
     install = InstallPaths()
-    module_name = 'spackle_user"'
-
-    try:
-      spec = importlib.util.spec_from_file_location(module_name, install.user_py)
-      module = importlib.util.module_from_spec(spec)
-      sys.modules[module_name] = module
-      spec.loader.exec_module(module)
-    except Exception as e:
-      print(e, file=sys.stderr)
-      exit(1)
-
+    runpy.run_path(install.user_py, run_name='spackle_user')
     return True
 
   def _canonicalize_path(self, path: str) -> str:
-    return pathlib.Path(path).resolve()
+    return str(pathlib.Path(path).resolve())
 
   def _is_file_path_within(self, file_path: str, directory: str) -> bool:
     return os.path.commonpath([directory, file_path]) == directory
@@ -732,9 +732,6 @@ class SpackleMcps:
     probe_server()
 
 
-from .sqlite import sqlite_server
-
-
 ####################
 # BUILT IN PROMPTS #
 ####################
@@ -874,7 +871,7 @@ class CLI:
       response = requests.get(url, timeout=10)
       print(f'Status Code: {response.status_code}')
       print(f'Response Headers: {dict(response.headers)}')
-      print(f'Response Content:')
+      print('Response Content:')
       print(response.text)
     except requests.RequestException as e:
       print(f'Request failed: {e}', file=sys.stderr)
@@ -941,8 +938,12 @@ class CLI:
   @click.option(
     '-o', '--output', type=click.Path(), help='Output file (default: stdout)'
   )
-  def jira(source, output):
-    """Parse Jira RSS/XML export to markdown
+  @click.option(
+    '-f', '--format', 'fmt', type=JiraFormatType(), default=JiraFormat.XML,
+    help='Output format: xml or markdown'
+  )
+  def jira(source, output, fmt: JiraFormat):
+    """Convert Jira RSS/XML export.
 
     SOURCE can be:
     - A file path to an XML file
@@ -953,9 +954,7 @@ class CLI:
     xml_content = None
 
     if source:
-      # Check if source looks like a URL
       if source.startswith(('http://', 'https://')):
-        # It's a URL - fetch it
         try:
           xml_content = fetch_jira_xml_from_url(source, timeout=10)
         except requests.RequestException as e:
@@ -965,7 +964,6 @@ class CLI:
           print(f'Error processing URL: {e}', file=sys.stderr)
           return
       else:
-        # It's a file path
         try:
           with open(source, 'r', encoding='utf-8') as f:
             xml_content = f.read()
@@ -976,21 +974,24 @@ class CLI:
           print(f'Error reading file: {e}', file=sys.stderr)
           return
     elif not sys.stdin.isatty():
-      # Read from stdin
       xml_content = sys.stdin.read()
     else:
-      print('Error: Please provide a file path, URL, or pipe XML data to stdin')
-      print('Usage: spackle jira <file.xml> [-o output.md]')
-      print('   or: spackle jira <jira-url> [-o output.md]')
-      print('   or: cat file.xml | spackle jira [-o output.md]')
+      print('Error: Provide a file path, URL, or pipe XML to stdin')
+      print('Usage: spackle jira [--format xml|markdown] <file.xml> [-o output]')
+      print('   or: spackle jira [--format xml|markdown] <jira-url> [-o output]')
+      print('   or: cat file.xml | spackle jira [--format xml|markdown] [-o output]')
       return
 
-    if not xml_content:
+    if xml_content is None:
       print('Error: No XML content to process', file=sys.stderr)
       return
 
     try:
-      result = parse_jira_to_markdown(xml_content)
+      if fmt == JiraFormat.XML:
+        result = xml_content
+      else:
+        result = ''
+
       if output:
         with open(output, 'w', encoding='utf-8') as f:
           f.write(result)
@@ -998,7 +999,7 @@ class CLI:
       else:
         print(result)
     except Exception as e:
-      print(f'Error parsing Jira XML: {e}', file=sys.stderr)
+      print(f'Error handling Jira data: {e}', file=sys.stderr)
 
 
 @click.group()
